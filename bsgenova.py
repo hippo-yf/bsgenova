@@ -8,6 +8,7 @@ import gzip
 import re
 from collections import namedtuple
 from multiprocessing import Pool
+from queue import Queue
 from argparse import ArgumentParser, Namespace
 
 import logging
@@ -19,7 +20,7 @@ import numpy as np
 # dmultinom = multinomial.pmf
 # from numba import jit
 
-__version__ = '1.0.0'
+__version__ = '1.1.0'
 
 def phredScore(x):
     # max score of 999
@@ -191,7 +192,7 @@ class SNVparams:
             '##FILTER=<ID=q30,Description="Quality<30">\n',
             '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n',
             '##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Genotype Quality. the Phred score -10*log10 (1 -  max posterior probability). If you do not want ambiguous results, filter sites with low GQ values.">\n',
-            '##FORMAT=<ID=GQH,Number=1,Type=Integer,Description="Genotype Quality of homozygote/heterozygote.In some cases of single-stranded converge, we are sure there is a SNV, but we can not determine the genotype. So, we express the GQH as the Phred score -10*log10 (1 - posterior probability of homozygote/heterozygote), to indicate the quality of homozygote/heterozygote. This is somewhat different with SNV calling from WGS data.">\n',
+            '##FORMAT=<ID=GQH,Number=1,Type=Integer,Description="Genotype Quality of the homozygous/heterozygous class of the called GT. In some cases of single-stranded converge, we are sure there is a SNV, but we can not determine the genotype. So, we express the GQH as the Phred score -10*log10 (1 - posterior probability of homozygote/heterozygote), to indicate the quality of homozygote/heterozygote. This is somewhat different with SNV calling from WGS data.">\n',
             '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Total Read Depth">\n',
             '##FORMAT=<ID=DPW,Number=1,Type=Integer,Description="Read Depth of Watson Strand">\n',
             '##FORMAT=<ID=DPC,Number=1,Type=Integer,Description="Read Depth of Crick Strand">\n',
@@ -337,6 +338,8 @@ def write_lines(res: SNVResultsBatch):
 
 class LineFile:
     def __init__(self, filename: str, batchSize: int):
+        if batchSize <= 0:
+            raise ValueError('batch size must be positive')
         if filename == "-":
             self.input = sys.stdin
         elif filename.endswith(".gz") :
@@ -355,14 +358,15 @@ class LineFile:
         i = 0
         lines = []
 
-        try:
-            while (l := self.input.readline().strip()) and (i < self.batchSize):
-                lines.append(l)
-                i += 1
-        except EOFError:
-            logging.warning('EOFError: Compressed file ended before the end-of-stream marker was reached')
-        except:
-            logging.warning('FileError: An error occurred while reading input file')
+        while i < self.batchSize:
+            line = self.input.readline()
+            if not line:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            lines.append(line)
+            i += 1
 
         if i < self.batchSize:
             self.exhausted = True
@@ -394,7 +398,8 @@ def BS_SNV_Caller_batch(lines: list, params: SNVparams):
     
     # base representation of Crick strand in this model
     # is different from .ATCG file
-    reads = array[:,(5,6,7,8, 11,10,13,12)].astype(int) 
+    raw_reads = array[:,(5,6,7,8, 11,10,13,12)].astype(int)
+    reads = raw_reads.copy()
 
     # sqrt-transform read counts
     
@@ -404,10 +409,11 @@ def BS_SNV_Caller_batch(lines: list, params: SNVparams):
 
     # exclude sites of low coverage
 
-    depth = np.sum(reads, axis=1)
+    depth = np.sum(raw_reads, axis=1)
     i = depth >= params.min_depth
     if i.sum() < len(lines):
         reads = reads[i, :]
+        raw_reads = raw_reads[i, :]
         array = array[i, :]
         depth = depth[i]
 
@@ -472,8 +478,8 @@ def BS_SNV_Caller_batch(lines: list, params: SNVparams):
     allele_freq = sig_post @ params.allele_weights.T
 
     # strand coverage
-    DP_watson = np.sum(reads[i_sig, :4], axis=1)
-    DP_crick = np.sum(reads[i_sig, 4:8], axis=1)
+    DP_watson = np.sum(raw_reads[i_sig, :4], axis=1)
+    DP_crick = np.sum(raw_reads[i_sig, 4:8], axis=1)
     depths = depth[i_sig]
 
     # probability of homozygote/heterozygote
@@ -510,6 +516,9 @@ def BS_SNV_Caller_batch(lines: list, params: SNVparams):
 
     # vcf_QUAL = np.fmin(MAX_PHRED_SCORE, np.int32(np.around(-10*np.log10(np.fmax(EPS, p_values)))))
     vcf_QUAL = phredScore(p_values)
+    genotypes = ('AA', 'TT', 'CC', 'GG', 'AC', 'AG', 'AT', 'CG', 'CT', 'GT')
+    # Confidence in the homozygous/heterozygous class of the called genotype.
+    vcf_GQH = phredScore(np.where(k_max_post < 4, p_heterzyte, p_homozyte))
 
     res_vcf = []
     for i in range(n_sig):
@@ -524,7 +533,8 @@ def BS_SNV_Caller_batch(lines: list, params: SNVparams):
         vcf_ID = '.'
 
         # if p_homozyte[i] < 0.8:
-        b = PROP_ALELLE > 0.05
+        called_genotype = genotypes[k_max_post[i]]
+        b = (PROP_ALELLE > 0.05) | np.isin(BASES_ord, list(called_genotype))
         if b.sum() == 0:
             vcf_ALT = '.'
         else:
@@ -543,30 +553,12 @@ def BS_SNV_Caller_batch(lines: list, params: SNVparams):
 
         vcf_FORMAT = 'GT:GQ:GQH:DP:DPW:DPC'
         
-        # score of homozygote
-        vcf_QUAL_HM = phredScore(p_heterzyte)
-        # score of heterzygote
-        vcf_QUAL_HT = phredScore(p_homozyte)
-        vcf_GQH = np.fmax(vcf_QUAL_HM, vcf_QUAL, vcf_QUAL_HT)
-
         # quality of certain genotype with max post prop
         vcf_GQ = phredScore(np.delete(sig_post[i,:], k_max_post[i]).sum())
 
-        # genotype 
-        if p_homozyte[i] > 0.5:
-            # vcf_GQH = vcf_QUAL_HM[i]
-            if allele_freq[i, a] > PROP_ALELLE[0]:
-                vcf_GT = '0/0'
-                # vcf_ALT = '.'
-            else:
-                vcf_GT = '1/1'
-                # vcf_ALT = BASES_ord[0]
-        else:
-            # vcf_GQH = vcf_QUAL_HT[i]
-            if allele_freq[i, a] > PROP_ALELLE[1]:
-                vcf_GT = '0/1'
-            else:
-                vcf_GT = '1/2'
+        # Encode the same maximum-posterior genotype used by GQ.
+        vcf_alleles = [reffs[i]] + list(BASES_ord[b])
+        vcf_GT = '/'.join(map(str, sorted(vcf_alleles.index(base) for base in called_genotype)))
 
         vcf_SAMPLE = f'{vcf_GT}:{vcf_GQ}:{vcf_GQH[i]}:{depths[i]}:{DP_watson[i]}:{DP_crick[i]}'
 
@@ -592,27 +584,38 @@ def BS_SNV_CAller(options: Namespace):
     # write header lines of vcf file
     wrt_ctl.out_vcf.writelines(params.VCF_HEADER)
 
-    # multi-process parallelization
-    with Pool(processes=params.num_process) as pool:
-        while True: 
-            if wrt_ctl.FLAG_WAIT == 'lower':
-                line_batch = next(ATCGfile)
-                if not line_batch: break
-
-                wrt_ctl.add_task_num()
-                pool.apply_async(BS_SNV_Caller_batch, (line_batch, params), callback=write_lines)
-
-                # pool.apply_async(calculate, (postp, (line_batch, args)), callback=writeLine)
-                # pool.apply_async(f, (int(id), name, float(x), float(y)), callback=writeLine)
-                # results = [pool.apply_async(calculate, task) for task in TASKS]
-
-            wrt_ctl.waitTime()
-
-        pool.close()
-        pool.join()
+    # Bound in-flight batches and deliver both successes and failures to the
+    # main process. File writes and exceptions never run in callback threads.
+    completed = Queue()
+    limit = max(1, params.pool_upper_num * params.num_process)
+    pending = 0
+    exhausted = False
+    try:
+        with Pool(processes=params.num_process) as pool:
+            while pending or not exhausted:
+                while not exhausted and pending < limit:
+                    line_batch = next(ATCGfile)
+                    if not line_batch:
+                        exhausted = True
+                        break
+                    pool.apply_async(
+                        BS_SNV_Caller_batch, (line_batch, params),
+                        callback=lambda result: completed.put((True, result)),
+                        error_callback=lambda error: completed.put((False, error)),
+                    )
+                    pending += 1
+                if pending:
+                    success, result = completed.get()
+                    pending -= 1
+                    if not success:
+                        raise result
+                    if result is not None:
+                        wrt_ctl.out_snv.writelines(result.snv)
+                        wrt_ctl.out_vcf.writelines(result.vcf)
+    finally:
         ATCGfile.close()
         wrt_ctl.close()
-    
+
 
 def BS_SNV_CAller_keep_order(options: Namespace):
     
@@ -633,34 +636,36 @@ def BS_SNV_CAller_keep_order(options: Namespace):
 
     FLAG_LAST_BATCH = False
     
-    # multi-process parallelization
-    with Pool(processes=params.num_process) as pool:
-        while True: 
-            if FLAG_LAST_BATCH: break
-            line_batches = []
-            i = 0
-            for _ in range(params.pool_upper_num*params.num_process):
-                line_batch = next(ATCGfile)
-                if not line_batch: 
-                    FLAG_LAST_BATCH = True
-                    break
-                else:
-                    line_batches.append(line_batch)
-                    i += 1
+    try:
+        # multi-process parallelization
+        with Pool(processes=params.num_process) as pool:
+            while True:
+                if FLAG_LAST_BATCH: break
+                line_batches = []
+                i = 0
+                for _ in range(params.pool_upper_num*params.num_process):
+                    line_batch = next(ATCGfile)
+                    if not line_batch:
+                        FLAG_LAST_BATCH = True
+                        break
+                    else:
+                        line_batches.append(line_batch)
+                        i += 1
 
-            if i == 0: break
-            # pool.apply_async(BS_SNV_Caller_batch, (line_batch, params), callback=write_lines)
+                if i == 0: break
+                # pool.apply_async(BS_SNV_Caller_batch, (line_batch, params), callback=write_lines)
 
-            # pool.apply_async(calculate, (postp, (line_batch, args)), callback=writeLine)
-            # results = pool.apply_async(BS_SNV_Caller_batch, (params,))
-            results = [pool.apply_async(BS_SNV_Caller_batch, (lines, params)) for lines in line_batches]
+                # pool.apply_async(calculate, (postp, (line_batch, args)), callback=writeLine)
+                # results = pool.apply_async(BS_SNV_Caller_batch, (params,))
+                results = [pool.apply_async(BS_SNV_Caller_batch, (lines, params)) for lines in line_batches]
 
-            for res in results:
-                write_lines(res.get())
+                for res in results:
+                    write_lines(res.get())
 
 
-        pool.close()
-        pool.join()
+            pool.close()
+            pool.join()
+    finally:
         ATCGfile.close()
         wrt_ctl.close()
 
@@ -678,13 +683,15 @@ def BS_SNV_CAller_single_process(options: Namespace):
     # write header lines of vcf file
     wrt_ctl.out_vcf.writelines(params.VCF_HEADER)
 
-    while line_batch := next(ATCGfile):
-        res = BS_SNV_Caller_batch(line_batch, params)
-        wrt_ctl.out_snv.writelines(res.snv)
-        wrt_ctl.out_vcf.writelines(res.vcf)
-
-    ATCGfile.close()
-    wrt_ctl.close()
+    try:
+        while line_batch := next(ATCGfile):
+            res = BS_SNV_Caller_batch(line_batch, params)
+            if res is not None:
+                wrt_ctl.out_snv.writelines(res.snv)
+                wrt_ctl.out_vcf.writelines(res.vcf)
+    finally:
+        ATCGfile.close()
+        wrt_ctl.close()
 
 
 def as_bool(x: str):

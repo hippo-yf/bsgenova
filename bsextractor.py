@@ -263,7 +263,7 @@ def methylExtractor(params: Parameters) -> None:
                 if (outfile_cg is not None) and nCT>0:
                     outfile_cg.write(f'{intrv.chr}\t{base}\t{intrv.start+i+params.coordinate_base}\t{CG_context}\t{dicontext}\t{meth_ratio:.2f}\t{covs.watson[1,i]}\t{nCT}\n')
                 if (outfile_bed is not None) and nCT>0 and CG_context=='CG':
-                    outfile_bed.write(f'{intrv.chr}\t{intrv.start+i+params.coordinate_base}\t{intrv.start+i+params.coordinate_base+1}\t{math.floor(meth_ratio*100)}\n')
+                    outfile_bed.write(f'{intrv.chr}\t{intrv.start+i}\t{intrv.start+i+1}\t{math.floor(meth_ratio*100)}\n')
 
             elif base == 'G':
                 bases_con = bases[(j-consize+1):(j+1)]
@@ -279,7 +279,7 @@ def methylExtractor(params: Parameters) -> None:
                 if (outfile_cg is not None) and nGA>0:
                     outfile_cg.write(f'{intrv.chr}\t{base}\t{intrv.start+i+params.coordinate_base}\t{CG_context}\t{dicontext}\t{meth_ratio:.2f}\t{covs.crick[2,i]}\t{nGA}\n')
                 if (outfile_bed is not None) and nGA>0 and CG_context=='CG':
-                    outfile_bed.write(f'{intrv.chr}\t{intrv.start+i+params.coordinate_base}\t{intrv.start+i+params.coordinate_base+1}\t{math.floor(meth_ratio*100)}\n')
+                    outfile_bed.write(f'{intrv.chr}\t{intrv.start+i}\t{intrv.start+i+1}\t{math.floor(meth_ratio*100)}\n')
             else:
                 CG_context = dicontext = "--"
                 meth_ratio = math.nan

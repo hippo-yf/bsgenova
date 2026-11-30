@@ -10,6 +10,23 @@ An **accurate**, **robust**, and **fast** genotype caller for **bisulfite-conver
 - bsgenova is memory- and disk-efficient
 - use bsextractor to extract methylation(C/G sites) and whole-genome (A/T/C/G sites) read coverage from bam file
 
+## Version 1.1
+
+This release fixes output correctness and failure handling:
+
+- Preserve every input row across batch boundaries and skip blank lines.
+- Call the maximum-posterior genotype consistently in `GT` and `GQ`.
+- Calculate `GQH` from the posterior probability of the called genotype's
+  homozygous/heterozygous class, independently of variant `QUAL`.
+- Report raw read depths and apply `--min-depth` before depth shrinking.
+- Handle batches without variants in single-process mode.
+- Propagate worker and input-reading errors instead of silently producing
+  incomplete results; close output files on failure.
+- Write bedGraph intervals using 0-based, half-open coordinates.
+
+Re-run previous analyses to obtain corrected results. A failed run can leave
+partial output files; use results only after the command exits successfully.
+
 ## Examples
 
 - call SNPs from ATCGmap file (with example data)  
@@ -27,10 +44,21 @@ An **accurate**, **robust**, and **fast** genotype caller for **bisulfite-conver
 ## Installation and dependencies
 
 - python >= 3.8
-- numpy >= 1.18
-- pysam >= 0.18 (only for ***bsextractor***)
+- numpy == 1.18.0 (locked environment)
+- pysam == 0.18.0 (locked environment; only needed by ***bsextractor***)
 
-You can use `pip` or `conda` or else to install `numpy` and `pysam`, or use `uv` to `sync` the project.
+The reproducible environment uses Python 3.8 and the versions in `uv.lock`.
+On Linux (or inside WSL on Windows), run:
+
+```sh
+uv sync --frozen --python 3.8
+mkdir -p output
+uv run --frozen python bsgenova.py -i data/example.ATCGmap.gz -o output/example
+```
+
+To keep an existing environment and create a separate one, set
+`UV_PROJECT_ENVIRONMENT=.venv-wsl` for both `uv sync` and `uv run`.
+You can also install the dependencies using `pip` or `conda`.
 
 
 ## Performance
@@ -52,7 +80,7 @@ You can use `pip` or `conda` or else to install `numpy` and `pysam`, or use `uv`
 |**parameter** | **type** | **description**| **defaults** |
 |  ----  | ----  | ----  | ----  |
 | `-i`, `--atcg-file` | `string` | an input `.ATCGmap[.gz]` file| read from `stdin` |
-| `-o`, `--output-prefix` | `string` | prefix of output files, for input `path/sample.ATCGmap.gz`, the deault output is `path/sample.snv.gz` and `path/sample.vcf.gz`, equivalent to set `-o path/sample` | prefix of output files; bsgenova will not create directory automatically |
+| `-o`, `--output-prefix` | `string` | prefix of output files; without `-o`, input `path/sample.ATCGmap.gz` produces `./sample.snv.gz` and `./sample.vcf.gz` in the current directory | prefix of output files; bsgenova will not create directory automatically |
 |`--sample-name`|`string`|the sample name used in vcf file. | use the basename of output specified by `--output-prefix` or derived from input ATCGmap file name|
 |`-m`, `--mutation-rate`| `float` | mutation rate that a haploid base is different with reference base |0.001 |
 |`-e`, `--error-rate` | `float` |error rate a base is mis-detected due to sequencing or mapping | 0.03|
@@ -63,7 +91,7 @@ You can use `pip` or `conda` or else to install `numpy` and `pysam`, or use `uv`
 |`--shrink-depth` |`integer` | sites with coverage larger than this value will be shrunk by a square-root transform | 60|
 |`--batch-size` |`integer` | a batch of genomic sites will be processed at the same time |10000|
 |`-P`, `--num-process` |`integer` | number of processes in parallel |4|
-|`--pool-lower-num` |`integer` | lower number of batches in memory pool per process |10|
+|`--pool-lower-num` |`integer` | retained for command-line compatibility; no longer used by the bounded task queue |10|
 |`--pool-upper-num` |`integer` | upper number of batches in memory pool per process |30|
 |`--keep-order` |`logical` | keep the results same order with input, if the order of sites makes no difference, set `False` to enable faster non-blocking asynchronous IO, True/False or Yes/No, case insensitive | True|
 |`-h`, `--help` | | show this help message and exit ||
@@ -131,9 +159,19 @@ an example
 
 ### .vcf file
 
+Output depths (`DP`, `DPW`, `DPC`, and the depth columns in `.snv`) are raw
+A/T/C/G read counts before depth shrinking. `--min-depth` also uses raw depth;
+the square-root transform affects only model likelihoods.
+
+`GT` is the maximum-posterior genotype, and `GQ` measures confidence in that
+same genotype. `GQH` measures confidence in the homozygous or heterozygous
+class of the called `GT`, using the posterior mass of the opposite class as
+the error probability. `ALT` always includes the non-reference alleles in
+`GT`, in addition to alleles with posterior frequency above 0.05.
+
 Standard .vcf file.
 
-an example
+Historical format example from version 1.0.0 (values are not a version 1.1 regression baseline)
 
 ```
 ##fileformat=VCFv4.4
@@ -186,9 +224,21 @@ Each of the following is optional
 
 - `ATCGmap` file, containing coverage information of all genomic sites
 - `CGmap` file, containing coverage information of C/G
-- `bedgraph` file, containing methylation levels of CG-context sites
+- `bedgraph` file, containing methylation levels of CG-context sites. Coordinates are always 0-based, half-open, independently of `--coordinate-base` (which controls ATCGmap/CGmap).
 
 # Citation
 
 Feng Y, Gao F. **bsgenova: an accurate, robust, and fast genotype caller for bisulfite-sequencing data.** *BMC Bioinformatics*. 2024;25(1):206. Published 2024 Jun 5. doi:10.1186/s12859-024-05821-7
 
+
+## Regression tests
+
+Run in an environment with the project dependencies installed:
+
+```sh
+python -m unittest discover -s test -v
+```
+
+Tests cover batch boundaries, genotype and quality consistency, raw depths,
+empty batches, worker failures, truncated input, and bedGraph coordinates
+using a synthetic indexed BAM and FASTA.

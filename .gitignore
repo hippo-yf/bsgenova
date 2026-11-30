@@ -1,5 +1,16 @@
 .vscode/
+
+# Python environments and caches
 .venv/
+.venv-*/
 __pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.ipynb_checkpoints/
+
+# Generated results and local large datasets
 output/
 large-data/
