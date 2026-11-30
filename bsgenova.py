@@ -8,19 +8,22 @@ import gzip
 import re
 from collections import namedtuple
 from multiprocessing import Pool
-from queue import Queue
-from argparse import ArgumentParser, Namespace
+import sqlite3
+import tempfile
+from contextlib import ExitStack
+from argparse import ArgumentParser, Namespace, SUPPRESS
 
 import logging
 logging.basicConfig(format='%(asctime)s - %(message)s')
 
+import pysam
 import numpy as np
 
 # from scipy.stats import multinomial
 # dmultinom = multinomial.pmf
 # from numba import jit
 
-__version__ = '1.1.0'
+__version__ = '1.1.1'
 
 def phredScore(x):
     # max score of 999
@@ -182,7 +185,7 @@ class SNVparams:
         ## vcf header
         self.VCF_HEADER = [
             '##fileformat=VCFv4.4\n',
-            f'##fileDate=%s\n' % time.strftime("%Y%m%d-%H:%M:%S", time.localtime()),
+            f'##fileDate=%s\n' % time.strftime("%Y%m%d", time.localtime()),
             f'##source=bsgenova (version {__version__}): {" ".join(sys.argv)}\n',
             '##INFO=<ID=NS,Number=1,Type=Integer,Description="Number of Samples with Data">\n',
             '##INFO=<ID=DP,Number=1,Type=Integer,Description="Total Read Depth">\n',
@@ -215,125 +218,7 @@ def shrink_depth(depth, threshold = 60):
     depth[depth > threshold] = np.round(np.sqrt(depth[depth > threshold]) + k)
     return depth
 
-class ControlWriteFile:
-
-    def __init__(self, params: SNVparams):
-        self.first = True
-        # self.current_snv = None
-        # self.current_vcf = None
-        self.TASKS_IN_QUEUE = 0
-
-        self.out_snv = gzip.open(params.out_snv, 'wt')
-        self.out_vcf = gzip.open(params.out_vcf, 'wt')
-
-        # Schimitter waiting
-        self.thres_u = params.pool_upper_num*params.num_process
-        self.thres_l = params.pool_lower_num*params.num_process
-        self.wtime = 0.01
-        self.FLAG_WAIT = 'lower'
-
-    def setWaitTimeFlag(self):
-        if self.FLAG_WAIT == 'upper':
-            if self.TASKS_IN_QUEUE < self.thres_l:
-                self.FLAG_WAIT = 'lower'
-        elif self.FLAG_WAIT == 'lower':
-            if self.TASKS_IN_QUEUE > self.thres_u:
-                self.FLAG_WAIT = 'upper'
-
-    def add_task_num(self):
-        self.TASKS_IN_QUEUE += 1
-        self.setWaitTimeFlag()
-
-    def minus_task_num(self):
-        self.TASKS_IN_QUEUE -= 1
-        self.setWaitTimeFlag()
-
-    def waitTime(self):
-        if self.FLAG_WAIT == 'upper':
-            time.sleep(self.wtime)
-
-    def close(self):
-        if not self.out_snv.closed:
-            self.out_snv.close()
-        if not self.out_vcf.closed:
-            self.out_vcf.close()
-
 SNVResultsBatch = namedtuple('SNVResultsBatch', ['snv', 'vcf'])
-
-# class SNVResultsBatch:
-
-#     def __init__(self, chrs, poss, reffs, p_values, p_homozyte, allele_freq, DP_watson, DP_crick):
-#         self.chrs = chrs
-#         self.poss = poss
-#         self.reffs = reffs
-#         self.p_values = p_values
-#         self.p_homozyte = p_homozyte
-#         self.allele_freq = allele_freq
-#         self.DP_watson = DP_watson
-#         self.DP_crick = DP_crick
-
-#         self.len = len(chrs)
-#         self.res_snv = None
-#         self.res_vcf = None
-    
-#     def format_snv(self):
-#         # .snv format output
-#         res_snv = []
-#         for i in range(self.len):
-#             res_snv.append('%s\t%s\t%s\t%.6e\t%.6e\t%.6e\t%.6e\t%.6e\t%.6e\t%d\t%d\n' % (
-#             self.chrs[i], self.poss[i], self.reffs[i],
-#             self.p_values[i], self.p_homozyte[i],
-#             self.allele_freq[i,0], self.allele_freq[i,1], self.allele_freq[i,2], self.allele_freq[i,3],
-#             self.DP_watson[i], self.DP_crick[i]
-#             ))
-#         self.res_snv = res_snv
-
-#     def format_vcf(self):
-        
-#         return None
-    
-#     def format_ouptput(self):
-#         self.format_snv()
-#         self.format_vcf()
-            
-#     def write_files(self, wrt_ctl: ControlWriteFile):
-#         wrt_ctl.minus_task_num()
-#         if self.res_snv is not None:
-#             for l in self.res_snv:
-#                 wrt_ctl.out_snv.write(l)
-#         if self.res_vcf is not None:
-#             for l in self.res_vcf:
-#                 wrt_ctl.out_vcf.write(l)
-
-
-# .snv format output
-def format_snv(chrs, poss, reffs, p_values, p_homozyte, allele_freq, DP_watson, DP_crick):
-
-    res_snv = []
-    for i in range(len(chrs)):
-        res_snv.append('%s\t%s\t%s\t%.6e\t%.6e\t%.6e\t%.6e\t%.6e\t%.6e\t%d\t%d\n' % (
-        chrs[i], poss[i], reffs[i],
-        p_values[i], p_homozyte[i],
-        allele_freq[i,0], allele_freq[i,1], allele_freq[i,2], allele_freq[i,3],
-        DP_watson[i], DP_crick[i]
-        ))
-    return res_snv
-
-
-def format_vcf(chrs, poss, reffs, p_values, p_homozyte, allele_freq, DP_watson, DP_crick):
-    return None
-
-
-def write_lines(res: SNVResultsBatch):
-    global wrt_ctl
-
-    wrt_ctl.minus_task_num()
-    if res is None: return
-
-    if res.snv is not None:
-        wrt_ctl.out_snv.writelines(res.snv)
-    if res.vcf is not None:
-        wrt_ctl.out_vcf.writelines(res.vcf)
 
 
 class LineFile:
@@ -543,7 +428,7 @@ def BS_SNV_Caller_batch(lines: list, params: SNVparams):
         # vcf_FILTER = []
         # if p_values[i] < 0.01: vcf_FILTER.append('q30')
         # if depths[i] <= 6: vcf_FILTER.append('dp6')
-        vcf_FILTER = 'PASS'
+        vcf_FILTER = 'q30' if vcf_QUAL[i] < 30 else 'PASS'
 
         # allele frequency
         vcf_af = ','.join(['%.3f' % x for x in PROP_ALELLE[b]])
@@ -567,131 +452,112 @@ def BS_SNV_Caller_batch(lines: list, params: SNVparams):
     return SNVResultsBatch(snv=res_snv, vcf=res_vcf)
     # return (res_snv, res_vcf)
 
-def BS_SNV_CAller(options: Namespace):
-    
-    ############################
-    ##
+def prepare_batch(lines, coordinate_base, contigs, reference_contigs):
+    normalized = []
+    for line in lines:
+        fields = line.split('\t')
+        if len(fields) != 16:
+            raise ValueError('ATCGmap rows must have 16 tab-separated columns')
+        chrom = fields[0]
+        if not chrom or re.search(r'[\s,<>"]', chrom):
+            raise ValueError('Invalid contig name: ' + repr(chrom))
+        position = int(fields[2]) + (1 - coordinate_base)
+        if position < 1:
+            raise ValueError('Input position must be >= its coordinate base; use --input-coordinate-base 0 for zero-based data')
+        if reference_contigs is not None:
+            if chrom not in reference_contigs:
+                raise ValueError('Contig missing from reference FAI: ' + chrom)
+            if position > reference_contigs[chrom]:
+                raise ValueError('Position exceeds reference contig length: ' + chrom)
+        if fields[1] not in 'ATCGN' or len(fields[1]) != 1:
+            raise ValueError('Reference base must be A, T, C, G or N')
+        counts = [int(fields[i]) for i in (5, 6, 7, 8, 10, 11, 12, 13)]
+        if any(count < 0 for count in counts):
+            raise ValueError('Read counts must be non-negative')
+        contigs.add(chrom)
+        fields[2] = str(position)
+        normalized.append('\t'.join(fields))
+    return normalized
 
-    # model params
+
+def BS_SNV_CAller(options: Namespace):
+    """Spool variant results to disk, then write globally sorted BGZF output."""
     params = SNVparams(options)
     params.set_model_params()
+    if params.num_process < 1 or params.pool_upper_num < 1:
+        raise ValueError('num-process and pool-upper-num must be positive')
+    if not params.sampleID or re.search(r'\s', params.sampleID):
+        raise ValueError('Sample name must be nonempty and contain no whitespace')
+    if getattr(options, 'keep_order', None) is not None:
+        logging.warning('--keep-order is deprecated and ignored; output is always coordinate-sorted')
 
-    # control writing results
-    global wrt_ctl 
-    wrt_ctl = ControlWriteFile(params)
-    ATCGfile = LineFile(params.infile, params.batch_size)
-
-    # write header lines of vcf file
-    wrt_ctl.out_vcf.writelines(params.VCF_HEADER)
-
-    # Bound in-flight batches and deliver both successes and failures to the
-    # main process. File writes and exceptions never run in callback threads.
-    completed = Queue()
-    limit = max(1, params.pool_upper_num * params.num_process)
-    pending = 0
-    exhausted = False
+    reference_contigs = None
+    if getattr(options, 'reference_fai', None):
+        reference_contigs = {}
+        with open(options.reference_fai) as handle:
+            for line in handle:
+                fields = line.rstrip().split('\t')
+                if len(fields) < 2 or fields[0] in reference_contigs:
+                    raise ValueError('Invalid or duplicate contig in reference FAI')
+                length = int(fields[1])
+                if length < 1 or not fields[0] or re.search(r'[\s,<>"]', fields[0]):
+                    raise ValueError('Invalid contig name or length in reference FAI')
+                reference_contigs[fields[0]] = length
+    contigs = set()
+    reader = LineFile(params.infile, params.batch_size)
+    output_dir = os.path.dirname(os.path.abspath(params.outprefix))
     try:
-        with Pool(processes=params.num_process) as pool:
-            while pending or not exhausted:
-                while not exhausted and pending < limit:
-                    line_batch = next(ATCGfile)
-                    if not line_batch:
+        with tempfile.TemporaryDirectory(prefix='.bsgenova-', dir=output_dir) as tempdir, ExitStack() as stack:
+            db = sqlite3.connect(os.path.join(tempdir, 'variants.sqlite'))
+            stack.callback(db.close)
+            db.execute('PRAGMA temp_store=FILE')
+            db.execute('CREATE TABLE variants (chrom TEXT, pos INTEGER, snv TEXT, vcf TEXT)')
+            pool = stack.enter_context(Pool(params.num_process)) if params.num_process > 1 else None
+            exhausted = False
+            while not exhausted:
+                jobs = []
+                for _ in range(params.pool_upper_num * params.num_process if pool else 1):
+                    lines = next(reader)
+                    if lines is None:
                         exhausted = True
                         break
-                    pool.apply_async(
-                        BS_SNV_Caller_batch, (line_batch, params),
-                        callback=lambda result: completed.put((True, result)),
-                        error_callback=lambda error: completed.put((False, error)),
-                    )
-                    pending += 1
-                if pending:
-                    success, result = completed.get()
-                    pending -= 1
-                    if not success:
-                        raise result
+                    lines = prepare_batch(lines, getattr(options, 'input_coordinate_base', 1),
+                                          contigs, reference_contigs)
+                    jobs.append(pool.apply_async(BS_SNV_Caller_batch, (lines, params))
+                                if pool else BS_SNV_Caller_batch(lines, params))
+                for job in jobs:
+                    result = job.get() if pool else job
                     if result is not None:
-                        wrt_ctl.out_snv.writelines(result.snv)
-                        wrt_ctl.out_vcf.writelines(result.vcf)
+                        db.executemany('INSERT INTO variants VALUES (?, ?, ?, ?)',
+                                       ((vcf.split('\t', 2)[0], int(vcf.split('\t', 2)[1]), snv, vcf)
+                                        for snv, vcf in zip(result.snv, result.vcf)))
+                db.commit()
+            # A disk-backed index avoids retaining all variant records in RAM.
+            db.execute('CREATE INDEX variant_order ON variants (chrom, pos)')
+            ordered_contigs = list(reference_contigs) if reference_contigs is not None else sorted(contigs)
+            headers = params.VCF_HEADER[:-1] + [
+                '##contig=<ID=%s%s>\n' % (chrom, ',length=%d' % reference_contigs[chrom]
+                                           if reference_contigs is not None else '')
+                for chrom in ordered_contigs
+            ] + params.VCF_HEADER[-1:]
+            # Stage complete outputs before replacing any previous successful run.
+            staged_snv = os.path.join(tempdir, 'result.snv.gz')
+            staged_vcf = os.path.join(tempdir, 'result.vcf.gz')
+            with gzip.open(staged_snv, 'wt') as snv_out, pysam.BGZFile(staged_vcf, 'w') as vcf_out:
+                vcf_out.write(''.join(headers).encode('utf-8'))
+                for chrom in ordered_contigs:
+                    for snv, vcf in db.execute('SELECT snv, vcf FROM variants WHERE chrom=? ORDER BY pos, rowid', (chrom,)):
+                        snv_out.write(snv)
+                        vcf_out.write(vcf.encode('utf-8'))
+            # Existing indexes describe the previous file and must not survive replacement.
+            for suffix in ('.tbi', '.csi'):
+                index_path = params.out_vcf + suffix
+                if os.path.exists(index_path):
+                    os.remove(index_path)
+            os.replace(staged_snv, params.out_snv)
+            os.replace(staged_vcf, params.out_vcf)
     finally:
-        ATCGfile.close()
-        wrt_ctl.close()
-
-
-def BS_SNV_CAller_keep_order(options: Namespace):
-    
-    ############################
-    ##
-
-    # model params
-    params = SNVparams(options)
-    params.set_model_params()
-
-    # control writing results
-    global wrt_ctl 
-    wrt_ctl = ControlWriteFile(params)
-    ATCGfile = LineFile(params.infile, params.batch_size)
-
-    # write header lines of vcf file
-    wrt_ctl.out_vcf.writelines(params.VCF_HEADER)
-
-    FLAG_LAST_BATCH = False
-    
-    try:
-        # multi-process parallelization
-        with Pool(processes=params.num_process) as pool:
-            while True:
-                if FLAG_LAST_BATCH: break
-                line_batches = []
-                i = 0
-                for _ in range(params.pool_upper_num*params.num_process):
-                    line_batch = next(ATCGfile)
-                    if not line_batch:
-                        FLAG_LAST_BATCH = True
-                        break
-                    else:
-                        line_batches.append(line_batch)
-                        i += 1
-
-                if i == 0: break
-                # pool.apply_async(BS_SNV_Caller_batch, (line_batch, params), callback=write_lines)
-
-                # pool.apply_async(calculate, (postp, (line_batch, args)), callback=writeLine)
-                # results = pool.apply_async(BS_SNV_Caller_batch, (params,))
-                results = [pool.apply_async(BS_SNV_Caller_batch, (lines, params)) for lines in line_batches]
-
-                for res in results:
-                    write_lines(res.get())
-
-
-            pool.close()
-            pool.join()
-    finally:
-        ATCGfile.close()
-        wrt_ctl.close()
-
-
-# disable parallelism
-def BS_SNV_CAller_single_process(options: Namespace):
-
-    # model params
-    params = SNVparams(options)
-    params.set_model_params()
-
-    wrt_ctl = ControlWriteFile(params)
-    ATCGfile = LineFile(params.infile, params.batch_size)
-
-    # write header lines of vcf file
-    wrt_ctl.out_vcf.writelines(params.VCF_HEADER)
-
-    try:
-        while line_batch := next(ATCGfile):
-            res = BS_SNV_Caller_batch(line_batch, params)
-            if res is not None:
-                wrt_ctl.out_snv.writelines(res.snv)
-                wrt_ctl.out_vcf.writelines(res.vcf)
-    finally:
-        ATCGfile.close()
-        wrt_ctl.close()
+        reader.close()
 
 
 def as_bool(x: str):
@@ -709,7 +575,7 @@ if __name__ == '__main__':
 
     parser = ArgumentParser(description=desc)
     parser.add_argument('-i', '--atcg-file', dest='infile', help='an input .ATCGmap[.gz] file, default: read from stdin', type=str, required=False, default="-")
-    parser.add_argument('-o', '--output-prefix', dest='outprefix', help='prefix of output files, a prefix.snv.gz and a prefix.vcf.gz will be returned, by default, same with input filename except suffix, for example, for input of path/sample.atcg.gz, the output is path/sample.snv.gz and path/sample.vcf.gz which is equivalent to setting -o path/sample', type=str, required=False, default='-')
+    parser.add_argument('-o', '--output-prefix', dest='outprefix', help='prefix of output files, a prefix.snv.gz and a prefix.vcf.gz will be returned, by default, the input basename before its first dot is used in the current directory', type=str, required=False, default='-')
     parser.add_argument('--sample-name', dest='sampleID', help='the sample name used in vcf file. by default, use the basename of output specified by --output-prefix', type=str, required=False, default='-')
     parser.add_argument('-m', '--mutation-rate', dest='mutation_rate', help='mutation rate of a haploid base', type=float, default=0.001)
     parser.add_argument('-e', '--error-rate', dest='error_rate', help='error rate that a base is mis-detected due to sequencing or mapping', type=float, default=0.03)
@@ -720,16 +586,13 @@ if __name__ == '__main__':
     parser.add_argument('--shrink-depth', dest='shrink_depth', help='sites with coverage greater than this value will be shrunk by a square-root transform', type=int, default=60)
     parser.add_argument('--batch-size', dest='batch_size', help='a batch of sites will be processed at the same time', type=int, default=10000)
     parser.add_argument('-P', '--num-process', dest='num_process', help='number of processes in parallel', type=int, default=4)
-    parser.add_argument('--pool-lower-num', dest='pool_lower_num', help='lower number of batches in memory pool per process', type=int, default=10)
+    parser.add_argument('--pool-lower-num', dest='pool_lower_num', help='deprecated; retained for compatibility and ignored', type=int, default=10)
     parser.add_argument('--pool-upper-num', dest='pool_upper_num', help='upper number of batches in memory pool per process', type=int, default=30)
-    parser.add_argument('--keep-order', dest='keep_order', help='keep the results same order with input, true/false, or yes/no', type=as_bool, default=True)
+    parser.add_argument('--keep-order', dest='keep_order', help=SUPPRESS, type=as_bool, default=None)
+    parser.add_argument('--input-coordinate-base', type=int, choices=(0, 1), default=1, help='coordinate base of input ATCGmap; VCF and SNV output are always 1-based')
+    parser.add_argument('--reference-fai', help='optional reference FASTA index: contig order, lengths and coordinate validation')
     parser.add_argument('-v', '--version', action='version', version='%(prog)s ' + __version__)
 
     options = parser.parse_args()
 
-    if options.num_process == 1:
-        BS_SNV_CAller_single_process(options)
-    elif options.keep_order:
-        BS_SNV_CAller_keep_order(options)
-    else:
-        BS_SNV_CAller(options)
+    BS_SNV_CAller(options)

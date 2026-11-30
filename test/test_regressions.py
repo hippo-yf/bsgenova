@@ -82,17 +82,18 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(int(sample[2]), int(caller.phredScore(posterior[4:].sum())))
         self.assertLess(int(sample[2]), 5)
 
-    def run_caller(self, tmp, mode, content):
+    def run_caller(self, tmp, mode, content, extra=(), stdin=False):
         source = Path(tmp) / "input.txt"
         source.write_text(content)
         prefix = Path(tmp) / mode
         process, ordered = {"single": (1, "True"), "ordered": (2, "True"),
                             "unordered": (2, "False")}[mode]
         run = subprocess.run(
-            [sys.executable, str(ROOT / "bsgenova.py"), "-i", str(source),
-             "-o", str(prefix), "-P", str(process), "--keep-order", ordered,
-             "--batch-size", "2", "--pool-upper-num", "1"],
-            capture_output=True, text=True, timeout=30)
+            [sys.executable, str(ROOT / "bsgenova.py"), "-i", "-" if stdin else str(source),
+             "-o", str(prefix), "-P", str(process),
+             *(["--keep-order", ordered] if mode != "single" else []),
+             "--batch-size", "2", "--pool-upper-num", "1", *extra],
+            input=content if stdin else None, capture_output=True, text=True, timeout=30)
         return run, prefix
 
     def test_modes_keep_all_variants_and_skip_empty_batches(self):
@@ -123,6 +124,81 @@ class RegressionTests(unittest.TestCase):
                 run, _ = self.run_caller(tmp, mode, content)
                 self.assertNotEqual(run.returncode, 0)
                 self.assertIn("ValueError", run.stderr)
+
+    def test_bgzf_global_sort_headers_and_index(self):
+        content = "\n".join(row(pos=pos).replace("chr1", chrom)
+                            for chrom, pos in [("chr2", 9), ("chr1", 8),
+                                               ("chr2", 1), ("chr1", 2), ("chr1", 2)]) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            for mode in ("single", "ordered", "unordered"):
+                run, prefix = self.run_caller(tmp, mode, content, stdin=True)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                if mode != "single":
+                    self.assertIn("deprecated", run.stderr)
+                path = str(prefix) + ".vcf.gz"
+                with pysam.VariantFile(path) as handle:
+                    self.assertEqual(list(handle.header.contigs), ["chr1", "chr2"])
+                    actual = [(record.contig, record.pos) for record in handle]
+                self.assertEqual(actual, [("chr1", 2), ("chr1", 2), ("chr1", 8),
+                                          ("chr2", 1), ("chr2", 9)])
+                with gzip.open(str(prefix) + ".snv.gz", "rt") as handle:
+                    self.assertEqual([(f[0], int(f[1])) for f in
+                                      (line.split("\t") for line in handle)], actual)
+                pysam.tabix_index(path, preset="vcf", force=True)
+                with pysam.VariantFile(path) as handle:
+                    self.assertEqual([r.pos for r in handle.fetch("chr2", 0, 10)], [1, 9])
+
+    def test_reference_order_lengths_and_coordinate_conversion(self):
+        content = row(pos=0) + "\n" + row(pos=9).replace("chr1", "chr2") + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            fai = Path(tmp) / "reference.fa.fai"
+            fai.write_text("chr2\t10\t0\t0\t0\nchr1\t20\t0\t0\t0\n")
+            run, prefix = self.run_caller(tmp, "ordered", content,
+                                          ["--input-coordinate-base", "0", "--reference-fai", str(fai)])
+            self.assertEqual(run.returncode, 0, run.stderr)
+            with pysam.VariantFile(str(prefix) + ".vcf.gz") as handle:
+                self.assertEqual(list(handle.header.contigs), ["chr2", "chr1"])
+                self.assertEqual(handle.header.contigs["chr1"].length, 20)
+                self.assertEqual([(r.contig, r.pos) for r in handle], [("chr2", 10), ("chr1", 1)])
+            for content, extra in [(row(pos=0), []), (row(pos=-1), ["--input-coordinate-base", "0"]),
+                                   (row(pos=21), ["--reference-fai", str(fai)]),
+                                   (row().replace("chr1", "chrX"), ["--reference-fai", str(fai)])]:
+                run, _ = self.run_caller(tmp, "single", content + "\n", extra)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn("ValueError", run.stderr)
+
+    def test_filter_matches_quality(self):
+        low = row("G", (3, 0, 0, 1, 3, 0, 0, 3))
+        result = caller.BS_SNV_Caller_batch([low, row(pos=2)], params())
+        fields = [line.split("\t") for line in result.vcf]
+        self.assertEqual(int(fields[0][5]), 29)
+        self.assertEqual(fields[0][6], "q30")
+        self.assertGreaterEqual(int(fields[1][5]), 30)
+        self.assertEqual(fields[1][6], "PASS")
+
+    def test_failed_run_preserves_outputs_and_success_invalidates_indexes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run, prefix = self.run_caller(tmp, "single", row() + "\n")
+            self.assertEqual(run.returncode, 0, run.stderr)
+            path = Path(str(prefix) + ".vcf.gz")
+            original = path.read_bytes()
+            pysam.tabix_index(str(path), preset="vcf", force=True)
+            run, _ = self.run_caller(tmp, "single", row(counts=("bad", 0, 0, 0, 0, 0, 0, 0)) + "\n")
+            self.assertNotEqual(run.returncode, 0)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertTrue(Path(str(path) + ".tbi").exists())
+            run, _ = self.run_caller(tmp, "single", row(pos=2) + "\n")
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertFalse(Path(str(path) + ".tbi").exists())
+            self.assertEqual(list(Path(tmp).glob(".bsgenova-*")), [])
+
+    def test_empty_output_is_valid_bgzf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for content in ("", row(counts=(20, 0, 0, 0, 20, 0, 0, 0)) + "\n"):
+                run, prefix = self.run_caller(tmp, "single", content)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                with pysam.VariantFile(str(prefix) + ".vcf.gz") as handle:
+                    self.assertEqual(list(handle), [])
 
     def test_bedgraph_coordinates_on_both_strands(self):
         with tempfile.TemporaryDirectory() as tmp:

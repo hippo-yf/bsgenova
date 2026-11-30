@@ -10,6 +10,19 @@ An **accurate**, **robust**, and **fast** genotype caller for **bisulfite-conver
 - bsgenova is memory- and disk-efficient
 - use bsextractor to extract methylation(C/G sites) and whole-genome (A/T/C/G sites) read coverage from bam file
 
+## Version 1.1.1
+
+- Always sort VCF and SNV output by contig and numeric position, including
+  unsorted input and stdin. `--keep-order` is deprecated and ignored.
+- Write VCF as BGZF, declare contigs, and mark records with `QUAL < 30` as `q30`.
+- Support explicit zero-based input conversion and optional reference FAI
+  validation. Stage outputs until processing completes successfully.
+- Remove stale VCF indexes when replacing output; rebuild indexes with tabix.
+- Require `pysam` for both tools. `.vcf.gz` now uses BGZF; `.snv.gz` remains gzip.
+
+Validation: 12 regression tests, plus BGZF reading, sorting, filtering and
+indexed region queries on the bundled K562 example.
+
 ## Version 1.1
 
 This release fixes output correctness and failure handling:
@@ -24,8 +37,8 @@ This release fixes output correctness and failure handling:
   incomplete results; close output files on failure.
 - Write bedGraph intervals using 0-based, half-open coordinates.
 
-Re-run previous analyses to obtain corrected results. A failed run can leave
-partial output files; use results only after the command exits successfully.
+Re-run previous analyses to obtain corrected results. Use results only after
+the command exits successfully.
 
 ## Examples
 
@@ -45,7 +58,7 @@ partial output files; use results only after the command exits successfully.
 
 - python >= 3.8
 - numpy == 1.18.0 (locked environment)
-- pysam == 0.18.0 (locked environment; only needed by ***bsextractor***)
+- pysam == 0.18.0 (locked environment; required by both tools, including BGZF output)
 
 The reproducible environment uses Python 3.8 and the versions in `uv.lock`.
 On Linux (or inside WSL on Windows), run:
@@ -93,7 +106,8 @@ You can also install the dependencies using `pip` or `conda`.
 |`-P`, `--num-process` |`integer` | number of processes in parallel |4|
 |`--pool-lower-num` |`integer` | retained for command-line compatibility; no longer used by the bounded task queue |10|
 |`--pool-upper-num` |`integer` | upper number of batches in memory pool per process |30|
-|`--keep-order` |`logical` | keep the results same order with input, if the order of sites makes no difference, set `False` to enable faster non-blocking asynchronous IO, True/False or Yes/No, case insensitive | True|
+|`--input-coordinate-base` |`integer` | input ATCGmap coordinates: 0 or 1; VCF and SNV output are always 1-based |1|
+|`--reference-fai` |`string` | optional FASTA index providing contig order, lengths, and coordinate validation | none |
 |`-h`, `--help` | | show this help message and exit ||
 
 ## Parameter selection
@@ -169,7 +183,38 @@ class of the called `GT`, using the posterior mass of the opposite class as
 the error probability. `ALT` always includes the non-reference alleles in
 `GT`, in addition to alleles with posterior frequency above 0.05.
 
-Standard .vcf file.
+VCF is written as BGZF-compressed `.vcf.gz`; `.snv.gz` remains gzip-compressed.
+Both outputs are globally sorted, even if input rows are out of order.
+With `--reference-fai`, contigs follow the FAI order and include their lengths
+in the VCF header. Otherwise, observed contigs are declared without invented
+lengths and sorted lexicographically (for example, `chr1`, `chr10`, `chr2`).
+Positions within each contig are sorted numerically; duplicate positions are
+preserved in input order.
+
+`--keep-order` is deprecated and omitted from help. Legacy invocations with
+`True` or `False` emit a warning; neither value disables sorting.
+
+Records with `QUAL < 30` receive `FILTER=q30`; other records receive `PASS`.
+The `--pvalue` threshold controls which variants are emitted independently of
+this filter label. Low-quality variants remain in the file with their label.
+
+Input coordinates default to 1-based. When using ATCGmap generated with
+`bsextractor.py --coordinate-base 0`, pass `--input-coordinate-base 0` to
+`bsgenova.py`. Coordinate conventions cannot be inferred reliably from data;
+VCF and SNV positions are always converted to 1-based. Invalid coordinates
+are rejected; the optional FAI additionally rejects unknown contigs and
+positions beyond contig lengths.
+
+Sorting uses temporary disk space in the output directory, proportional to
+variant output size. Final files are staged until processing and compression
+complete. Existing `.tbi`/`.csi` indexes are removed when replacing the VCF,
+because they refer to the previous file. Build a fresh index for region access:
+
+```sh
+tabix -p vcf output/sample.vcf.gz
+```
+
+Index creation is not automatic; sequential reading does not require one.
 
 Historical format example from version 1.0.0 (values are not a version 1.1 regression baseline)
 
@@ -240,5 +285,6 @@ python -m unittest discover -s test -v
 ```
 
 Tests cover batch boundaries, genotype and quality consistency, raw depths,
-empty batches, worker failures, truncated input, and bedGraph coordinates
-using a synthetic indexed BAM and FASTA.
+empty batches, failure handling, truncated input, bedGraph coordinates using
+a synthetic indexed BAM and FASTA, global sorting, BGZF reading and tabix
+indexing, reference contig metadata, coordinate conversion, and VCF filtering.
