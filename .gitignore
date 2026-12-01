@@ -14,3 +14,4 @@ htmlcov/
 # Generated results and local large datasets
 output/
 large-data/
+bench/
