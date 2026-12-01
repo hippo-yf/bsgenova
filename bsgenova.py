@@ -4,17 +4,23 @@ import time
 import sys
 import os
 import io
-import gzip
+from bsio import open_gzip, validate_output_paths, publish_outputs
 import re
 from collections import namedtuple
-from multiprocessing import Pool
+from itertools import islice
+from concurrent.futures import ProcessPoolExecutor
 import sqlite3
 import tempfile
 from contextlib import ExitStack
-from argparse import ArgumentParser, Namespace, SUPPRESS
+from argparse import ArgumentParser, Namespace, SUPPRESS, ArgumentTypeError
 
 import logging
 logging.basicConfig(format='%(asctime)s - %(message)s')
+
+# Each worker performs small (8 x 10) matrix products. Avoid nested BLAS
+# thread pools by default; explicit user thread settings take precedence.
+for _thread_variable in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
+    os.environ.setdefault(_thread_variable, '1')
 
 import pysam
 import numpy as np
@@ -23,7 +29,7 @@ import numpy as np
 # dmultinom = multinomial.pmf
 # from numba import jit
 
-__version__ = '1.1.1'
+__version__ = '1.2.0'
 
 def phredScore(x):
     # max score of 999
@@ -35,6 +41,18 @@ def phredScore(x):
 
 class SNVparams:
     def __init__(self, args: Namespace):
+        for name in ('mutation_rate', 'error_rate', 'methy_cg', 'methy_ncg', 'pvalue'):
+            value = getattr(args, name)
+            if not np.isfinite(value) or not 0 <= value <= 1:
+                raise ValueError(name + ' must be finite and between 0 and 1')
+        if args.mutation_rate + args.error_rate >= 1:
+            raise ValueError('mutation_rate + error_rate must be less than 1')
+        if args.pvalue <= 0:
+            raise ValueError('pvalue must be greater than zero')
+        for name in ('min_depth', 'shrink_depth', 'batch_size', 'num_process', 'pool_upper_num'):
+            if getattr(args, name) < 1:
+                raise ValueError(name + ' must be positive')
+        self.gzip_backend = getattr(args, "gzip_backend", "auto")
         self.infile = args.infile
         self.outprefix = args.outprefix
         self.sampleID = args.sampleID
@@ -115,7 +133,7 @@ class SNVparams:
         P_CC = self.P_CCs[pattern]
         P_GC = self.P_GCs[pattern]
         
-        mx = np.log(np.vstack([
+        probabilities = np.vstack([
             (P_AW+P_TC)/2, (P_TW+P_AC)/2, (P_CW+P_GC)/2, (P_GW+P_CC)/2, # A T C G
             (P_AW+P_CW+P_TC+P_GC)/4, # AC
             (P_AW+P_GW+P_TC+P_CC)/4, # AG
@@ -124,8 +142,9 @@ class SNVparams:
             (P_CW+P_TW+P_AC+P_GC)/4, # CT
             (P_GW+P_TW+P_AC+P_CC)/4  # GT
             # ], dtype=float).T) # dtype is introduced in Ver 1.24
-            ]).T)
-        return mx
+            ]).T
+        with np.errstate(divide="ignore"):
+            return np.log(probabilities)
 
     def set_likelihood(self):
         self.loglik= {'CG': self.log_likelihood('CG'), 'CH': self.log_likelihood('CH')}
@@ -182,11 +201,12 @@ class SNVparams:
         self.out_snv = self.outprefix + ".snv.gz"
         self.out_vcf = self.outprefix + ".vcf.gz"
         
+        command = ' '.join(sys.argv).replace('\r', r'\r').replace('\n', r'\n').replace('\t', r'\t')
         ## vcf header
         self.VCF_HEADER = [
             '##fileformat=VCFv4.4\n',
             f'##fileDate=%s\n' % time.strftime("%Y%m%d", time.localtime()),
-            f'##source=bsgenova (version {__version__}): {" ".join(sys.argv)}\n',
+            f'##source=bsgenova (version {__version__}): {command}\n',
             '##INFO=<ID=NS,Number=1,Type=Integer,Description="Number of Samples with Data">\n',
             '##INFO=<ID=DP,Number=1,Type=Integer,Description="Total Read Depth">\n',
             '##INFO=<ID=DPW,Number=1,Type=Integer,Description="Read Depth of Watson Strand">\n',
@@ -219,16 +239,17 @@ def shrink_depth(depth, threshold = 60):
     return depth
 
 SNVResultsBatch = namedtuple('SNVResultsBatch', ['snv', 'vcf'])
+PreparedBatch = namedtuple('PreparedBatch', ['chrs', 'refs', 'poss', 'patterns', 'reads'])
 
 
 class LineFile:
-    def __init__(self, filename: str, batchSize: int):
+    def __init__(self, filename: str, batchSize: int, gzip_backend="auto"):
         if batchSize <= 0:
             raise ValueError('batch size must be positive')
         if filename == "-":
             self.input = sys.stdin
         elif filename.endswith(".gz") :
-            self.input = gzip.open(filename, 'rt')
+            self.input = open_gzip(filename, 'rt', backend=gzip_backend)
         else :
             self.input = io.open(filename, 'r')
         self.batchSize = batchSize
@@ -239,76 +260,45 @@ class LineFile:
         if self.exhausted:
             return None
         
-        # number of read lines 
-        i = 0
         lines = []
-
-        while i < self.batchSize:
-            line = self.input.readline()
-            if not line:
+        while len(lines) < self.batchSize:
+            chunk = list(islice(self.input, self.batchSize - len(lines)))
+            if not chunk:
+                self.exhausted = True
                 break
-            line = line.strip()
-            if not line:
-                continue
-            lines.append(line)
-            i += 1
-
-        if i < self.batchSize:
-            self.exhausted = True
-
-        if i > 0:
-            return lines
-        else:
-            return None
+            lines.extend(line.rstrip('\r\n') for line in chunk if line.strip())
+        return lines or None
 
     def close(self):
-        if not self.input.closed:
+        if self.input is not sys.stdin and not self.input.closed:
             self.input.close()
 
 
 # @jit(nopython=True)
 def BS_SNV_Caller_batch(lines: list, params: SNVparams):
 
-    if len(lines) == 0:
+    if not isinstance(lines, PreparedBatch):
+        if not lines:
+            return None
+        lines = prepare_batch(lines, 1, set(), None)
+
+    depth = np.sum(lines.reads, axis=1)
+    keep = (lines.refs != 'N') & (depth >= params.min_depth)
+    if not keep.any():
         return None
-    
-    line_res = [l.split('\t') for l in lines]
-
-    array = np.array(line_res)
-
-    ## exclude Ns
-    i = array[:,1] != 'N'
-    if sum(i) < len(lines):
-        array = array[i,:]
-    
-    # base representation of Crick strand in this model
-    # is different from .ATCG file
-    raw_reads = array[:,(5,6,7,8, 11,10,13,12)].astype(int)
+    raw_reads = lines.reads[keep]
+    depth = depth[keep]
+    refs = lines.refs[keep]
+    patterns = lines.patterns[keep]
+    chrs_all = lines.chrs[keep]
+    poss_all = lines.poss[keep]
     reads = raw_reads.copy()
+    high = reads > params.shrink_depth
+    if high.any():
+        reads[high] = shrink_depth(reads[high], params.shrink_depth)
 
-    # sqrt-transform read counts
-    
-    i = reads > params.shrink_depth
-    if i.sum() > 0:
-        reads[i] = shrink_depth(reads[i], params.shrink_depth)
-
-    # exclude sites of low coverage
-
-    depth = np.sum(raw_reads, axis=1)
-    i = depth >= params.min_depth
-    if i.sum() < len(lines):
-        reads = reads[i, :]
-        raw_reads = raw_reads[i, :]
-        array = array[i, :]
-        depth = depth[i]
-
-    ## basic vars
-    
     BASES = np.array(['A', 'T', 'C', 'G'])
-    N_rows, _ = array.shape
-
-    refs = array[:,1]
-    patterns = array[:,3]
+    N_rows = len(refs)
 
     is_CG = patterns == 'CG'
 
@@ -316,17 +306,31 @@ def BS_SNV_Caller_batch(lines: list, params: SNVparams):
 
     post_mx = np.zeros((N_rows, 10))
 
-    post_mx[is_CG, :] = reads[is_CG, :] @ params.loglik['CG']
-    post_mx[np.logical_not(is_CG), :] = reads[np.logical_not(is_CG), :] @ params.loglik['CH']
-
-    post_mx = np.exp(post_mx - np.max(post_mx, axis=1, keepdims=True))
-
-    # priors
+    for pattern, selected in (('CG', is_CG), ('CH', ~is_CG)):
+        loglik = params.loglik[pattern]
+        if np.isfinite(loglik).all():
+            post_mx[selected] = reads[selected] @ loglik
+        else:
+            # Zero observations contribute zero even when their probability is
+            # zero; positive observations of impossible categories exclude a GT.
+            impossible = np.isneginf(loglik)
+            scores = reads[selected] @ np.where(impossible, 0, loglik)
+            scores[(reads[selected] > 0).astype(np.int8) @ impossible.astype(np.int8) > 0] = -np.inf
+            post_mx[selected] = scores
 
     prior_mx = np.zeros((N_rows, 10))
-
     for ref in BASES:
         prior_mx[refs == ref, :] = params.priors[ref]
+    # Retain the established arithmetic for ordinary positive-probability data.
+    # With zero priors, normalize only among hypotheses that are possible.
+    if (prior_mx == 0).any():
+        with np.errstate(divide='ignore'):
+            post_mx += np.log(prior_mx)
+        prior_mx = np.ones_like(prior_mx)
+    maxima = np.max(post_mx, axis=1, keepdims=True)
+    if not np.isfinite(maxima).all():
+        raise ValueError('Observed counts are impossible under the selected model parameters')
+    post_mx = np.exp(post_mx - maxima)
 
     # post prob and normalization
 
@@ -353,8 +357,8 @@ def BS_SNV_Caller_batch(lines: list, params: SNVparams):
     # return singnificant sites only
 
     p_values = p_value[i_sig]
-    chrs = array[i_sig, 0]
-    poss = array[i_sig, 2]
+    chrs = chrs_all[i_sig]
+    poss = poss_all[i_sig]
     reffs = refs[i_sig]
     
     # post prop of sig sites
@@ -405,79 +409,91 @@ def BS_SNV_Caller_batch(lines: list, params: SNVparams):
     # Confidence in the homozygous/heterozygous class of the called genotype.
     vcf_GQH = phredScore(np.where(k_max_post < 4, p_heterzyte, p_homozyte))
 
+    # Sum the nine alternative posteriors directly (not 1-max, which loses
+    # precision for confident calls), preserving their original order.
+    alternatives = np.ones(sig_post.shape, dtype=bool)
+    alternatives[np.arange(n_sig), k_max_post] = False
+    vcf_GQs = phredScore(sig_post[alternatives].reshape(n_sig, 9).sum(axis=1))
+    # Sort all three non-reference allele probabilities in one NumPy call.
+    # Preserve the previous per-row argsort order, including tied frequencies.
+    alt_mask = reffs[:, None] != BASES
+    alt_freq = allele_freq[alt_mask].reshape(n_sig, 3)
+    alt_bases = np.broadcast_to(BASES, (n_sig, 4))[alt_mask].reshape(n_sig, 3)
+    alt_order = np.argsort(-alt_freq, axis=1)
+    sorted_freq = np.take_along_axis(alt_freq, alt_order, axis=1).tolist()
+    sorted_bases = np.take_along_axis(alt_bases, alt_order, axis=1).tolist()
+
+    # Convert once to Python scalars: formatting thousands of tiny NumPy arrays
+    # costs more than the three-allele bookkeeping itself.
+    records = zip(chrs.tolist(), poss.tolist(), reffs.tolist(),
+                  sorted_bases, sorted_freq, k_max_post.tolist(),
+                  vcf_QUAL.tolist(), vcf_GQs.tolist(), vcf_GQH.tolist(),
+                  depths.tolist(), DP_watson.tolist(), DP_crick.tolist())
     res_vcf = []
-    for i in range(n_sig):
-        # except the ref
-        a = BASES == reffs[i]
-        # alt = np.logical_and([True]*4, ~a)
-        alt = np.logical_not(a)
-        order = np.argsort(-allele_freq[i, alt])
-        BASES_ord = BASES[alt][order]
-        PROP_ALELLE = allele_freq[i, alt][order]
-
-        vcf_ID = '.'
-
-        # if p_homozyte[i] < 0.8:
-        called_genotype = genotypes[k_max_post[i]]
-        b = (PROP_ALELLE > 0.05) | np.isin(BASES_ord, list(called_genotype))
-        if b.sum() == 0:
-            vcf_ALT = '.'
-        else:
-            vcf_ALT = ','.join(BASES_ord[b])
-
-        # vcf_FILTER = []
-        # if p_values[i] < 0.01: vcf_FILTER.append('q30')
-        # if depths[i] <= 6: vcf_FILTER.append('dp6')
-        vcf_FILTER = 'q30' if vcf_QUAL[i] < 30 else 'PASS'
-
-        # allele frequency
-        vcf_af = ','.join(['%.3f' % x for x in PROP_ALELLE[b]])
-        vcf_INFO = f'NS=1;DP={depths[i]};DPW={DP_watson[i]};DPC={DP_crick[i]}'
-        if b.sum() != 0:
-            vcf_INFO += f';AF={vcf_af}'
-
-        vcf_FORMAT = 'GT:GQ:GQH:DP:DPW:DPC'
-        
-        # quality of certain genotype with max post prop
-        vcf_GQ = phredScore(np.delete(sig_post[i,:], k_max_post[i]).sum())
-
-        # Encode the same maximum-posterior genotype used by GQ.
-        vcf_alleles = [reffs[i]] + list(BASES_ord[b])
-        vcf_GT = '/'.join(map(str, sorted(vcf_alleles.index(base) for base in called_genotype)))
-
-        vcf_SAMPLE = f'{vcf_GT}:{vcf_GQ}:{vcf_GQH[i]}:{depths[i]}:{DP_watson[i]}:{DP_crick[i]}'
-
-        res_vcf.append(f'{chrs[i]}\t{poss[i]}\t{vcf_ID}\t{reffs[i]}\t{vcf_ALT}\t{vcf_QUAL[i]}\t{vcf_FILTER}\t{vcf_INFO}\t{vcf_FORMAT}\t{vcf_SAMPLE}\n')
+    for chrom, pos, ref, bases, frequencies, genotype, qual, gq, gqh, dp, dpw, dpc in records:
+        called_genotype = genotypes[genotype]
+        selected = [(base, freq) for base, freq in zip(bases, frequencies)
+                    if freq > 0.05 or base in called_genotype]
+        alt = ','.join(base for base, _ in selected) or '.'
+        filter_value = 'q30' if qual < 30 else 'PASS'
+        info = f'NS=1;DP={dp};DPW={dpw};DPC={dpc}'
+        if selected:
+            info += ';AF=' + ','.join('%.3f' % freq for _, freq in selected)
+        alleles = [ref] + [base for base, _ in selected]
+        gt = '/'.join(map(str, sorted(alleles.index(base) for base in called_genotype)))
+        sample = f'{gt}:{gq}:{gqh}:{dp}:{dpw}:{dpc}'
+        res_vcf.append(f'{chrom}\t{pos}\t.\t{ref}\t{alt}\t{qual}\t{filter_value}\t{info}\tGT:GQ:GQH:DP:DPW:DPC\t{sample}\n')
 
     return SNVResultsBatch(snv=res_snv, vcf=res_vcf)
     # return (res_snv, res_vcf)
 
 def prepare_batch(lines, coordinate_base, contigs, reference_contigs):
-    normalized = []
+    chrs, refs, poss, patterns, reads = [], [], [], [], []
     for line in lines:
         fields = line.split('\t')
         if len(fields) != 16:
             raise ValueError('ATCGmap rows must have 16 tab-separated columns')
         chrom = fields[0]
-        if not chrom or re.search(r'[\s,<>"]', chrom):
-            raise ValueError('Invalid contig name: ' + repr(chrom))
+        # Validate each contig name once per batch, not once per site.
+        if chrom not in contigs:
+            if not chrom or re.search(r'[\s,<>"]', chrom):
+                raise ValueError('Invalid contig name: ' + repr(chrom))
+            if reference_contigs is not None and chrom not in reference_contigs:
+                raise ValueError('Contig missing from reference FAI: ' + chrom)
+            contigs.add(chrom)
         position = int(fields[2]) + (1 - coordinate_base)
+        if position > 2**63 - 1:
+            raise ValueError('Input position exceeds the supported integer range')
+        if fields[3] not in ('CG', 'CH', 'CHG', 'CHH', '--'):
+            raise ValueError('Unknown methylation context: ' + fields[3])
         if position < 1:
             raise ValueError('Input position must be >= its coordinate base; use --input-coordinate-base 0 for zero-based data')
         if reference_contigs is not None:
-            if chrom not in reference_contigs:
-                raise ValueError('Contig missing from reference FAI: ' + chrom)
             if position > reference_contigs[chrom]:
                 raise ValueError('Position exceeds reference contig length: ' + chrom)
         if fields[1] not in 'ATCGN' or len(fields[1]) != 1:
             raise ValueError('Reference base must be A, T, C, G or N')
-        counts = [int(fields[i]) for i in (5, 6, 7, 8, 10, 11, 12, 13)]
-        if any(count < 0 for count in counts):
-            raise ValueError('Read counts must be non-negative')
-        contigs.add(chrom)
-        fields[2] = str(position)
-        normalized.append('\t'.join(fields))
-    return normalized
+        counts = (fields[5], fields[6], fields[7], fields[8],
+                  fields[11], fields[10], fields[13], fields[12])
+        chrs.append(chrom)
+        refs.append(fields[1])
+        poss.append(str(position))
+        patterns.append(fields[3])
+        reads.append(counts)
+    counts = np.asarray(reads, dtype=np.int64).reshape(-1, 8)
+    if (counts < 0).any():
+        raise ValueError('Read counts must be non-negative')
+    if (counts > 2147483647).any() or (counts.sum(axis=1) > 2147483647).any():
+        raise ValueError('Read depth exceeds the VCF Integer range')
+    return PreparedBatch(np.array(chrs), np.array(refs), np.array(poss),
+                         np.array(patterns), counts)
+
+
+def call_input_batch(lines, params, coordinate_base, reference_contigs):
+    """Parse and call in the worker; return only contigs and variant records."""
+    contigs = set()
+    prepared = prepare_batch(lines, coordinate_base, contigs, reference_contigs)
+    return contigs, BS_SNV_Caller_batch(prepared, params)
 
 
 def BS_SNV_CAller(options: Namespace):
@@ -486,11 +502,12 @@ def BS_SNV_CAller(options: Namespace):
     params.set_model_params()
     if params.num_process < 1 or params.pool_upper_num < 1:
         raise ValueError('num-process and pool-upper-num must be positive')
-    if not params.sampleID or re.search(r'\s', params.sampleID):
+    if not params.sampleID or not params.sampleID.isprintable() or re.search(r'\s', params.sampleID):
         raise ValueError('Sample name must be nonempty and contain no whitespace')
     if getattr(options, 'keep_order', None) is not None:
         logging.warning('--keep-order is deprecated and ignored; output is always coordinate-sorted')
 
+    validate_output_paths([params.infile, getattr(options, 'reference_fai', None)], [params.out_snv, params.out_vcf, params.out_vcf + ".tbi", params.out_vcf + ".csi"])
     reference_contigs = None
     if getattr(options, 'reference_fai', None):
         reference_contigs = {}
@@ -503,16 +520,26 @@ def BS_SNV_CAller(options: Namespace):
                 if length < 1 or not fields[0] or re.search(r'[\s,<>"]', fields[0]):
                     raise ValueError('Invalid contig name or length in reference FAI')
                 reference_contigs[fields[0]] = length
+        if not reference_contigs:
+            raise ValueError('Reference FAI is empty')
     contigs = set()
-    reader = LineFile(params.infile, params.batch_size)
+    reader = LineFile(params.infile, params.batch_size, params.gzip_backend)
     output_dir = os.path.dirname(os.path.abspath(params.outprefix))
     try:
         with tempfile.TemporaryDirectory(prefix='.bsgenova-', dir=output_dir) as tempdir, ExitStack() as stack:
             db = sqlite3.connect(os.path.join(tempdir, 'variants.sqlite'))
             stack.callback(db.close)
+            # This database is disposable staging data, never a recoverable
+            # output. Skip durability fsyncs/journaling on the temporary store.
+            db.execute('PRAGMA journal_mode=OFF')
+            db.execute('PRAGMA synchronous=OFF')
+            # Larger pages reduce small random I/O on mounted filesystems.
+            # Keep the page cache bounded (64 MiB), even for genome-wide runs.
+            db.execute('PRAGMA page_size=65536')
+            db.execute('PRAGMA cache_size=-65536')
             db.execute('PRAGMA temp_store=FILE')
             db.execute('CREATE TABLE variants (chrom TEXT, pos INTEGER, snv TEXT, vcf TEXT)')
-            pool = stack.enter_context(Pool(params.num_process)) if params.num_process > 1 else None
+            pool = stack.enter_context(ProcessPoolExecutor(max_workers=params.num_process)) if params.num_process > 1 else None
             exhausted = False
             while not exhausted:
                 jobs = []
@@ -521,17 +548,17 @@ def BS_SNV_CAller(options: Namespace):
                     if lines is None:
                         exhausted = True
                         break
-                    lines = prepare_batch(lines, getattr(options, 'input_coordinate_base', 1),
-                                          contigs, reference_contigs)
-                    jobs.append(pool.apply_async(BS_SNV_Caller_batch, (lines, params))
-                                if pool else BS_SNV_Caller_batch(lines, params))
+                    args = (lines, params, getattr(options, 'input_coordinate_base', 1), reference_contigs)
+                    jobs.append(pool.submit(call_input_batch, *args)
+                                if pool else call_input_batch(*args))
                 for job in jobs:
-                    result = job.get() if pool else job
+                    batch_contigs, result = job.result() if pool else job
+                    contigs.update(batch_contigs)
                     if result is not None:
                         db.executemany('INSERT INTO variants VALUES (?, ?, ?, ?)',
                                        ((vcf.split('\t', 2)[0], int(vcf.split('\t', 2)[1]), snv, vcf)
                                         for snv, vcf in zip(result.snv, result.vcf)))
-                db.commit()
+            db.commit()
             # A disk-backed index avoids retaining all variant records in RAM.
             db.execute('CREATE INDEX variant_order ON variants (chrom, pos)')
             ordered_contigs = list(reference_contigs) if reference_contigs is not None else sorted(contigs)
@@ -543,19 +570,14 @@ def BS_SNV_CAller(options: Namespace):
             # Stage complete outputs before replacing any previous successful run.
             staged_snv = os.path.join(tempdir, 'result.snv.gz')
             staged_vcf = os.path.join(tempdir, 'result.vcf.gz')
-            with gzip.open(staged_snv, 'wt') as snv_out, pysam.BGZFile(staged_vcf, 'w') as vcf_out:
+            with open_gzip(staged_snv, 'wt', backend=params.gzip_backend) as snv_out, pysam.BGZFile(staged_vcf, 'w') as vcf_out:
                 vcf_out.write(''.join(headers).encode('utf-8'))
                 for chrom in ordered_contigs:
                     for snv, vcf in db.execute('SELECT snv, vcf FROM variants WHERE chrom=? ORDER BY pos, rowid', (chrom,)):
                         snv_out.write(snv)
                         vcf_out.write(vcf.encode('utf-8'))
-            # Existing indexes describe the previous file and must not survive replacement.
-            for suffix in ('.tbi', '.csi'):
-                index_path = params.out_vcf + suffix
-                if os.path.exists(index_path):
-                    os.remove(index_path)
-            os.replace(staged_snv, params.out_snv)
-            os.replace(staged_vcf, params.out_vcf)
+            publish_outputs([(staged_snv, params.out_snv), (staged_vcf, params.out_vcf)],
+                            [params.out_vcf + '.tbi', params.out_vcf + '.csi'])
     finally:
         reader.close()
 
@@ -564,7 +586,7 @@ def as_bool(x: str):
     x = x.upper()
     if x in ["TRUE", "T", "YES", "Y"] : return True
     if x in ["FALSE", "F", "NO", "N"] : return False
-    return None
+    raise ArgumentTypeError('Expected true/false or yes/no')
 
 if __name__ == '__main__':
 
@@ -589,6 +611,7 @@ if __name__ == '__main__':
     parser.add_argument('--pool-lower-num', dest='pool_lower_num', help='deprecated; retained for compatibility and ignored', type=int, default=10)
     parser.add_argument('--pool-upper-num', dest='pool_upper_num', help='upper number of batches in memory pool per process', type=int, default=30)
     parser.add_argument('--keep-order', dest='keep_order', help=SUPPRESS, type=as_bool, default=None)
+    parser.add_argument('--gzip-backend', choices=('auto', 'isal', 'stdlib'), default='auto', help='gzip input/SNV compression backend; VCF always uses BGZF')
     parser.add_argument('--input-coordinate-base', type=int, choices=(0, 1), default=1, help='coordinate base of input ATCGmap; VCF and SNV output are always 1-based')
     parser.add_argument('--reference-fai', help='optional reference FASTA index: contig order, lengths and coordinate validation')
     parser.add_argument('-v', '--version', action='version', version='%(prog)s ' + __version__)

@@ -10,36 +10,6 @@ An **accurate**, **robust**, and **fast** genotype caller for **bisulfite-conver
 - bsgenova is memory- and disk-efficient
 - use bsextractor to extract methylation(C/G sites) and whole-genome (A/T/C/G sites) read coverage from bam file
 
-## Version 1.1.1
-
-- Always sort VCF and SNV output by contig and numeric position, including
-  unsorted input and stdin. `--keep-order` is deprecated and ignored.
-- Write VCF as BGZF, declare contigs, and mark records with `QUAL < 30` as `q30`.
-- Support explicit zero-based input conversion and optional reference FAI
-  validation. Stage outputs until processing completes successfully.
-- Remove stale VCF indexes when replacing output; rebuild indexes with tabix.
-- Require `pysam` for both tools. `.vcf.gz` now uses BGZF; `.snv.gz` remains gzip.
-
-Validation: 12 regression tests, plus BGZF reading, sorting, filtering and
-indexed region queries on the bundled K562 example.
-
-## Version 1.1
-
-This release fixes output correctness and failure handling:
-
-- Preserve every input row across batch boundaries and skip blank lines.
-- Call the maximum-posterior genotype consistently in `GT` and `GQ`.
-- Calculate `GQH` from the posterior probability of the called genotype's
-  homozygous/heterozygous class, independently of variant `QUAL`.
-- Report raw read depths and apply `--min-depth` before depth shrinking.
-- Handle batches without variants in single-process mode.
-- Propagate worker and input-reading errors instead of silently producing
-  incomplete results; close output files on failure.
-- Write bedGraph intervals using 0-based, half-open coordinates.
-
-Re-run previous analyses to obtain corrected results. Use results only after
-the command exits successfully.
-
 ## Examples
 
 - call SNPs from ATCGmap file (with example data)  
@@ -74,6 +44,47 @@ To keep an existing environment and create a separate one, set
 You can also install the dependencies using `pip` or `conda`.
 
 
+## Optional accelerated gzip I/O
+
+Install the `fastgzip` extra to enable the pinned `isal==1.7.2` backend:
+
+```sh
+uv sync --frozen --extra fastgzip --python 3.8
+uv run --frozen --extra fastgzip python bsgenova.py -i data/example.ATCGmap.gz -o output/example
+```
+
+For the existing WSL environment, set `UV_PROJECT_ENVIRONMENT=.venv-wsl`
+for both commands. Keep `bsio.py` alongside the two scripts when copying them.
+
+Both tools accept `--gzip-backend auto|isal|stdlib`:
+
+- `auto` (default): ISA-L if installed, otherwise standard-library gzip.
+- `isal`: require ISA-L; fail with an installation hint if unavailable.
+- `stdlib`: use the original gzip implementation and compression level 9.
+
+The accelerator uses DEFLATE with a standard gzip wrapper and ISA-L level 2.
+Levels are not equivalent to zlib's levels. It operates on streams, including
+concatenated gzip members, rather than loading an entire genome into memory.
+`bsgenova` accelerates ATCGmap input and `.snv.gz` output; `bsextractor`
+accelerates its gzip outputs. VCF still uses HTSlib BGZF and remains indexable.
+
+We evaluated libdeflate as well, but its Python whole-buffer interface is not
+used for genome-sized gzip streams. See the [ISA-L Python documentation](https://python-isal.readthedocs.io/en/v1.7.2/)
+and [libdeflate documentation](https://github.com/ebiggers/libdeflate).
+
+On the same 999,950-row example, alternating three runs per backend gave:
+
+| Processes | Standard gzip | ISA-L gzip |
+| --- | --- | --- |
+| 1 | 3.12 s | 2.58 s |
+| 4 | 1.87 s | 1.34 s |
+
+All decompressed records matched. The example `.snv.gz` grew from 118,762 to
+146,844 bytes (about 24%); compression ratio depends on data. Use `stdlib`
+when smaller gzip files matter more than speed. VCF compression is unchanged.
+Compatibility tests cover standard gzip readers, concatenated members, empty
+streams, truncated input, CRC corruption and the optional-dependency fallback.
+
 ## Performance
 
 ### For autosomes
@@ -83,6 +94,52 @@ You can also install the dependencies using `pip` or `conda`.
 ### For chromosome X
 
 ![img](pic/fig3-ROC-chr-X.svg)
+
+### Runtime optimization benchmark
+
+The bundled `data/example.ATCGmap.gz` contains 999,950 rows. On the development
+machine (Arch WSL, project/output on a Windows-mounted drive, Python 3.8.20,
+NumPy 1.18.0), two runs per configuration gave:
+
+| Processes | v1.1.1 | First optimization |
+| --- | --- | --- |
+| 1 | 17.3?42.9 s | 4.5?5.0 s |
+| 4 | 5.9?6.7 s | 3.8?4.1 s |
+
+A second optimization moves parsing/validation into workers and reduces
+per-row Python work and temporary database commits. In a separate comparison,
+versions were run alternately three times per configuration on the same input;
+median end-to-end times were:
+
+| Processes | First optimization | Second optimization | Time reduction |
+| --- | --- | --- | --- |
+| 1 | 4.58 s | 3.38 s | 26% |
+| 4 | 3.98 s | 1.78 s | 55% |
+
+All runs produced identical decompressed SNV/VCF content after excluding
+run-specific date and command-line headers (sample name held constant).
+
+A third optimization targets output-heavy workloads. A synthetic input of
+100,000 sites, all called as variants, was run with four processes, alternating
+versions three times. The median decreased from **5.20 s to 1.41 s** (73% less
+time). Both SNV and VCF output hashes matched after excluding run-specific
+headers. This synthetic result measures sorting/formatting throughput, not a
+representative whole-genome variant rate. A matching three-run alternating
+comparison on the ordinary 999,950-row example gave 3.38 s to 2.87 s with one
+process and 1.98 s to 1.78 s with four processes; the gain is smaller than in
+the output-heavy case and subject to run-to-run variation. The cache target adds up to roughly
+64 MiB for SQLite pages, independently of the worker batch memory budget.
+
+These timings include startup, input parsing, sorting and compression. They
+are environment-dependent, especially temporary-file synchronization on the
+mounted drive; they are not a whole-genome performance guarantee. The main
+observed bottleneck was SQLite commit synchronization, not variant inference.
+The temporary sorting database now skips durability journaling and fsyncs;
+it is discarded on failure and never used as a recoverable result.
+
+The example SNV/VCF output matches v1.1.1 after excluding run-specific header
+metadata. A separate 10,000-site randomized comparison also produced identical
+SNV and VCF records.
 
 ## Resource usage
 
@@ -106,6 +163,7 @@ You can also install the dependencies using `pip` or `conda`.
 |`-P`, `--num-process` |`integer` | number of processes in parallel |4|
 |`--pool-lower-num` |`integer` | retained for command-line compatibility; no longer used by the bounded task queue |10|
 |`--pool-upper-num` |`integer` | upper number of batches in memory pool per process |30|
+|`--gzip-backend` |`string` | gzip input and SNV output backend: auto, isal, or stdlib; VCF remains BGZF |auto|
 |`--input-coordinate-base` |`integer` | input ATCGmap coordinates: 0 or 1; VCF and SNV output are always 1-based |1|
 |`--reference-fai` |`string` | optional FASTA index providing contig order, lengths, and coordinate validation | none |
 |`-h`, `--help` | | show this help message and exit ||
@@ -262,6 +320,7 @@ Historical format example from version 1.0.0 (values are not a version 1.1 regre
 |`--base-quality`|`integer`|base sequencing quality threshold|0|
 |`--read-quality`|`integer`|read mapping quality threshold|0|
 |`--coordinate-base`|`integer`|0/1-based coordinate of output|1|
+|`--gzip-backend`|`string`|gzip output backend: auto, isal, or stdlib|auto|
 
 ## Outputs
 
@@ -288,3 +347,129 @@ Tests cover batch boundaries, genotype and quality consistency, raw depths,
 empty batches, failure handling, truncated input, bedGraph coordinates using
 a synthetic indexed BAM and FASTA, global sorting, BGZF reading and tabix
 indexing, reference contig metadata, coordinate conversion, and VCF filtering.
+
+## Logic audit and test coverage
+
+Run the complete suite in the locked environment:
+
+```sh
+uv run --frozen --extra fastgzip python -m unittest discover -s test -v
+```
+
+The audit suite contains 51 tests, with additional parameterized subcases:
+
+| Test module | Coverage |
+| --- | --- |
+| `test_model.py` | Independent scalar posterior oracle, all ten genotypes, reference bases and contexts, zero probabilities, parameter bounds, Phred scores, depth shrinking and integer overflow |
+| `test_extractor.py` | Synthetic indexed BAM/FASTA, Watson/Crick counts, strand swap, quality/FLAG filters, CG/CHG/CHH, reference edges, coordinates, chunk invariance and extraction-to-indexed-VCF pipeline |
+| `test_regressions.py` | Batch completeness, raw depth, GT/GQ/GQH, global sorting, FAI order, duplicate positions, empty results, BGZF reading and tabix queries |
+| `test_compression.py` | Both gzip backends, optional dependency fallback, CRC/truncation errors, empty/concatenated members and BGZF input |
+| `test_io_safety.py` | Path aliases (including links), publication rollback, index preservation, stdin ownership and line endings |
+| `test_cli.py` | CLI rejection, preservation of existing results, spawn multiprocessing and abrupt worker death |
+
+The 999,950-row example retains the same 5,484 variant records under default
+parameters after this audit (excluding run-specific VCF header metadata).
+This is software validation, not a claim of biological accuracy for every
+library preparation or aligner.
+
+### Input and failure behavior
+
+Probabilities must be finite and in [0,1], with `mutation-rate + error-rate < 1`
+and `pvalue > 0`. Depth thresholds, batch sizes and process counts must be
+positive. Exact zero methylation/error/mutation settings are handled explicitly;
+observations impossible under the chosen model cause an error. Read depths
+must fit the VCF signed 32-bit Integer range. Accepted context labels are
+`CG`, `CH`, `CHG`, `CHH` and `--`.
+
+The extractor requires an indexed BAM and at least one output. Unknown requested
+FASTA contigs and conflicting BAM/FASTA lengths are errors; reference contigs
+absent from the BAM are treated as having no coverage. Primary coverage excludes
+unmapped, duplicate, secondary, supplementary and QC-failed reads, then applies
+the mapping/base-quality thresholds. bedGraph values are integer percentages
+rounded down using integer arithmetic, avoiding floating-point off-by-one errors.
+
+File outputs are staged, and ordinary publication errors restore previous files
+and indexes. Multi-file replacement is not a crash/power-loss atomic transaction.
+If restoration itself fails, backup locations are reported and retained. Stdout
+is streamed and cannot be rolled back; use shell pipeline error handling (for
+example, `set -o pipefail` in Bash) when connecting the tools.
+
+### Model choices requiring separate scientific review
+
+The scalar oracle intentionally checks the existing observation approximation
+and prior weights. It does not replace them with a different biological model.
+The legacy prior uses `p=(mutation_rate + error_rate)/3` and assigns `p?` to
+non-reference heterozygotes as well as non-reference homozygotes. An independent
+unordered two-allele construction would give non-reference heterozygotes `2p?`.
+This difference is retained for compatibility and needs an explicit model
+decision before changing calls. The [original paper](https://pmc.ncbi.nlm.nih.gov/articles/PMC11151569/)
+describes the Bayesian diploid framework but does not provide a full table of
+these implemented diploid weights in its main text.
+
+Watson/Crick grouping still follows BAM `is_reverse` (optionally swapped), not
+aligner-specific bisulfite tags or mate-of-origin inference. Verify this convention
+for the library/aligner, particularly paired-end or non-directional data. The
+current tests validate that documented grouping, not every aligner's conventions.
+
+## Updates
+
+### Version 1.2
+
+Released 2026-12-01 (package version `1.2.0`, Git tag `v1.2`).
+Validated with 51 tests and unchanged default calls on the bundled million-row example.
+
+- Handle zero-probability model boundaries without `0 * log(0)` NaNs; reject
+  impossible observations and invalid/non-finite parameters explicitly.
+- Correct CpG detection at reference edges/unknown flanks and exact integer
+  bedGraph percentages; exclude supplementary alignments from primary coverage.
+- Validate input/output path conflicts, input schemas, VCF depth ranges and
+  reference/BAM consistency. Preserve stdin/stdout and close owned resources.
+- Roll back ordinary output publication errors, including old VCF indexes, and
+  report abrupt worker exits instead of waiting indefinitely.
+
+- Add optional ISA-L acceleration for streaming gzip compression/decompression
+  in both tools, with automatic standard-library fallback. VCF remains BGZF.
+
+- Parse input once into typed batches inside worker processes instead of
+  repeatedly converting text or serializing all parsing in the main process.
+- Convert and validate read counts in batches, validate contig names once per
+  batch, and read input in chunks without dropping boundary rows.
+- Filter low-depth/reference-N rows before model work and compute GQ in batches.
+- Sort ALT alleles in batches and format VCF records using Python scalars.
+- Use 64 KiB pages and a roughly 64 MiB page-cache target for the disposable
+  sorting database to reduce small disk operations on mounted filesystems.
+- Avoid durable transaction synchronization for the disposable sorting database;
+  commit the temporary database once per run; final outputs still use staged replacement.
+- Default BLAS to one thread per worker to avoid nested parallelism. Explicit
+  `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, or `MKL_NUM_THREADS` settings are
+  respected. Use `-P` to control worker processes.
+
+### Version 1.1.1
+
+- Always sort VCF and SNV output by contig and numeric position, including
+  unsorted input and stdin. `--keep-order` is deprecated and ignored.
+- Write VCF as BGZF, declare contigs, and mark records with `QUAL < 30` as `q30`.
+- Support explicit zero-based input conversion and optional reference FAI
+  validation. Stage outputs until processing completes successfully.
+- Remove stale VCF indexes when replacing output; rebuild indexes with tabix.
+- Require `pysam` for both tools. `.vcf.gz` now uses BGZF; `.snv.gz` remains gzip.
+
+Validation: 12 regression tests, plus BGZF reading, sorting, filtering and
+indexed region queries on the bundled K562 example.
+
+### Version 1.1
+
+This release fixes output correctness and failure handling:
+
+- Preserve every input row across batch boundaries and skip blank lines.
+- Call the maximum-posterior genotype consistently in `GT` and `GQ`.
+- Calculate `GQH` from the posterior probability of the called genotype's
+  homozygous/heterozygous class, independently of variant `QUAL`.
+- Report raw read depths and apply `--min-depth` before depth shrinking.
+- Handle batches without variants in single-process mode.
+- Propagate worker and input-reading errors instead of silently producing
+  incomplete results; close output files on failure.
+- Write bedGraph intervals using 0-based, half-open coordinates.
+
+Re-run previous analyses to obtain corrected results. Use results only after
+the command exits successfully.

@@ -125,6 +125,67 @@ class RegressionTests(unittest.TestCase):
                 self.assertNotEqual(run.returncode, 0)
                 self.assertIn("ValueError", run.stderr)
 
+    def test_vcf_allele_ties_and_reference_only_format(self):
+        cases = [
+            ([0, .5, .5, 0, 0, 0, 0, 0, 0, 0], "T,C", "1/1", "0.500,0.500"),
+            ([0, 0, 0, 0, 0, 0, 0, 1, 0, 0], "C,G", "1/2", "0.500,0.500"),
+            ([0, .4, .4, .2, 0, 0, 0, 0, 0, 0], "T,C,G", "1/1", "0.400,0.400,0.200"),
+            ([1, 0, 0, 0, 0, 0, 0, 0, 0, 0], ".", "0/0", None),
+        ]
+        for posterior, alt, gt, af in cases:
+            with self.subTest(alt=alt):
+                p = params()
+                p.pvalue = 1.1
+                p.loglik = {context: np.zeros((8, 10)) for context in ("CG", "CH")}
+                p.priors["A"] = np.array(posterior)
+                fields = caller.BS_SNV_Caller_batch([row()], p).vcf[0].strip().split("\t")
+                self.assertEqual(fields[4], alt)
+                self.assertEqual(fields[9].split(":")[0], gt)
+                if af is None:
+                    self.assertNotIn("AF=", fields[7])
+                else:
+                    self.assertEqual(fields[7].split("AF=")[1], af)
+
+    def test_parallel_validation_and_nonvariant_contigs(self):
+        reference_only = row(counts=(20, 0, 0, 0, 20, 0, 0, 0)).replace("chr1", "chr2")
+        with tempfile.TemporaryDirectory() as tmp:
+            content = row() + "\n" + row(pos=2) + "\n" + reference_only + "\n"
+            run, prefix = self.run_caller(tmp, "ordered", content)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            with pysam.VariantFile(str(prefix) + ".vcf.gz") as handle:
+                self.assertEqual(list(handle.header.contigs), ["chr1", "chr2"])
+                self.assertEqual([r.contig for r in handle], ["chr1", "chr1"])
+            for count in ("bad", "-1", "1.5", "", "9223372036854775808"):
+                with self.subTest(count=count):
+                    bad = row(counts=(count, 0, 20, 0, 0, 0, 20, 0), pos=3)
+                    run, _ = self.run_caller(tmp, "ordered", row() + "\n" + row(pos=2) + "\n" + bad + "\n")
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertRegex(run.stderr, "ValueError|OverflowError")
+
+    def test_unused_columns_remain_ignored(self):
+        fields = row().split("\t")
+        fields[4] = fields[9] = fields[14] = fields[15] = "unused"
+        self.assertEqual(caller.BS_SNV_Caller_batch(["\t".join(fields)], params()),
+                         caller.BS_SNV_Caller_batch([row()], params()))
+
+    def test_prepared_batch_matches_text_batch(self):
+        lines = [row("C", (1, 0, 0, 0, 6, 41, 0, 3)),
+                 row(pos=2), row("N", pos=3),
+                 row(counts=(0, 0, 1000, 0, 0, 0, 1000, 0), pos=4)]
+        contigs = set()
+        batch = caller.prepare_batch(lines, 1, contigs, None)
+        self.assertEqual(contigs, {"chr1"})
+        self.assertEqual(batch.reads.tolist()[0], [1, 0, 0, 0, 41, 6, 3, 0])
+        expected = caller.BS_SNV_Caller_batch(lines, params())
+        actual = caller.BS_SNV_Caller_batch(batch, params())
+        self.assertEqual(actual, expected)
+        self.assertEqual([line.split("\t")[1] for line in actual.vcf], ["1", "2", "4"])
+
+    def test_empty_and_filtered_batches(self):
+        self.assertIsNone(caller.BS_SNV_Caller_batch([], params()))
+        for lines in ([row("N")], [row(counts=(1, 0, 0, 0, 0, 0, 0, 0))]):
+            self.assertIsNone(caller.BS_SNV_Caller_batch(lines, params()))
+
     def test_bgzf_global_sort_headers_and_index(self):
         content = "\n".join(row(pos=pos).replace("chr1", chrom)
                             for chrom, pos in [("chr2", 9), ("chr1", 8),
